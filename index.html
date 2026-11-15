@@ -3,6 +3,36 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<script>
+/* מתחילים למשוך את פרטי החדר כבר ברגע הראשון, במקביל לטעינת הדף,
+   וגם מכסים את המסך כדי שמי שנכנס מקישור לא יראה בכלל את דף הבית. */
+(function () {
+  var m = location.search.match(/[?&]room=(\d{4})/);
+  if (!m) return;
+  window.__joinCode = m[1];
+  document.documentElement.setAttribute('data-joining', '1');
+  try {
+    window.__joinRoom = fetch('https://samuel-clickers-58c0a-default-rtdb.firebaseio.com/rooms/' + m[1] + '.json')
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; });
+  } catch (e) { window.__joinRoom = null; }
+})();
+</script>
+<style>
+  #join-loading { display:none; }
+  html[data-joining] #join-loading {
+    display:flex; position:fixed; inset:0; z-index:99999;
+    align-items:center; justify-content:center; flex-direction:column; gap:18px;
+    background:var(--paper, #EEF1F6); color:var(--text, #1B2430);
+    font-family:'Assistant', sans-serif; font-weight:700; font-size:1.2em; text-align:center;
+  }
+  #join-loading .jl-spin {
+    width:52px; height:52px; border-radius:50%;
+    border:6px solid rgba(27,36,48,.15); border-top-color:var(--accent, #FFB627);
+    animation:jlspin .9s linear infinite;
+  }
+  @keyframes jlspin { to { transform:rotate(360deg); } }
+</style>
 <title>קרב מוחות</title>
 <link rel="icon" type="image/svg+xml" href="icon.svg">
 <link rel="apple-touch-icon" href="icon.svg">
@@ -760,6 +790,8 @@
 </head>
 <body>
 
+<div id="join-loading"><div class="jl-spin"></div><div>רגע, פותח לך את המשחק…</div></div>
+
 <a href="https://shmualdeutsch-create.github.io/shmuel-games/" class="hub-link">⟵ למשחקים של שמואל</a>
 
 <!-- ===== תפריט ראשי ===== -->
@@ -1252,14 +1284,24 @@ try {
 }
 
 /* ===================== הצטרפות דרך קישור ===================== */
+function hideJoinLoading() {
+  document.documentElement.removeAttribute('data-joining');
+}
+
 function checkJoinLinkOnLoad() {
-  const params = new URLSearchParams(location.search);
-  const code = params.get('room');
-  if (!code || !/^\d{4}$/.test(code) || !firebaseReady) return;
-  db.ref('rooms/' + code).once('value').then(snap => {
-    if (!snap.exists()) return;
-    showJoinFlow(code, snap.val());
-  }).catch(() => {});
+  const code = window.__joinCode || new URLSearchParams(location.search).get('room');
+  if (!code || !/^\d{4}$/.test(code)) { hideJoinLoading(); return; }
+  // החדר כבר נמשך ברקע מרגע פתיחת הדף; אם זה נכשל, נופלים חזרה ל-Firebase
+  const pending = window.__joinRoom
+    || (firebaseReady ? db.ref('rooms/' + code).once('value').then(snap => snap.val()) : Promise.resolve(null));
+  pending.then(data => {
+    if (data) { showJoinFlow(code, data); hideJoinLoading(); return; }
+    if (!firebaseReady) { hideJoinLoading(); return; }
+    return db.ref('rooms/' + code).once('value').then(snap => {
+      if (snap.exists()) showJoinFlow(code, snap.val());
+      hideJoinLoading();
+    });
+  }).catch(() => hideJoinLoading());
 }
 
 function showJoinFlow(code, roomData) {
