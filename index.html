@@ -1733,10 +1733,76 @@ function createRoom() {
   });
 }
 
+/* ===================== הגנה מפני רמאים =====================
+   רק המחשב של המנחה יודע את הניקוד האמיתי. אם מישהו משנה ניקוד, שם,
+   או מוחק שחקן דרך F12 - המחשב של המנחה מחזיר את זה מיד למה שהיה.
+   גם התשובה הראשונה של כל שחקן נשמרת, כך שאי אפשר להחליף תשובה של מישהו אחר. */
+let hostTrueScores = {};   // pid -> ניקוד אמיתי
+let hostKnownPlayers = {}; // pid -> { name, joinedAt }
+let hostFirstAnswers = {}; // idx -> { pid -> { choiceIndex, at } }
+
+function resetHostGuard() {
+  hostTrueScores = {};
+  hostKnownPlayers = {};
+  hostFirstAnswers = {};
+}
+
+function guardHostRoom() {
+  const st = hostRoomState;
+  if (!st) return;
+  const players = st.players || {};
+  const fix = {};
+  Object.keys(players).forEach(pid => {
+    const p = players[pid];
+    if (!p || typeof p !== 'object') return;
+    if (!hostKnownPlayers[pid]) {
+      hostKnownPlayers[pid] = { name: String(p.name || ''), joinedAt: p.joinedAt || Date.now() };
+      hostTrueScores[pid] = 0; // שחקן חדש תמיד מתחיל מאפס
+    }
+    if (p.score !== hostTrueScores[pid]) {
+      fix['players/' + pid + '/score'] = hostTrueScores[pid];
+      p.score = hostTrueScores[pid];
+    }
+    if (p.name !== hostKnownPlayers[pid].name) {
+      fix['players/' + pid + '/name'] = hostKnownPlayers[pid].name;
+      p.name = hostKnownPlayers[pid].name;
+    }
+  });
+  // שחקן שנמחק באמצע המשחק - מחזירים אותו (באמצע משחק אי אפשר לצאת לבד)
+  if (st.phase !== 'lobby' && st.phase !== 'finished' && st.phase !== 'stopped') {
+    Object.keys(hostKnownPlayers).forEach(pid => {
+      if (!players[pid]) {
+        const k = hostKnownPlayers[pid];
+        const restored = { name: k.name, score: hostTrueScores[pid] || 0, joinedAt: k.joinedAt };
+        fix['players/' + pid] = restored;
+        players[pid] = restored;
+      }
+    });
+    st.players = players;
+  }
+  // שומרים את התשובה הראשונה שכל שחקן שלח לשאלה הנוכחית
+  if (st.phase === 'question' && typeof st.questionIndex === 'number' && st.answers && st.answers[st.questionIndex]) {
+    const idx = st.questionIndex;
+    const seen = hostFirstAnswers[idx] || (hostFirstAnswers[idx] = {});
+    const ans = st.answers[idx];
+    Object.keys(ans).forEach(pid => {
+      const a = ans[pid];
+      if (!seen[pid] && a && typeof a.choiceIndex === 'number') {
+        seen[pid] = { choiceIndex: a.choiceIndex, at: a.at || 0 };
+      }
+    });
+  }
+  if (Object.keys(fix).length) db.ref('rooms/' + hostRoomCode).update(fix);
+}
+
 function listenHostRoom() {
+  resetHostGuard();
   db.ref('rooms/' + hostRoomCode).on('value', snap => {
     hostRoomState = snap.val();
-    if (hostRoomState) renderHost();
+    if (hostRoomState) {
+      guardHostRoom();
+      renderHost();
+    }
   });
 }
 
@@ -1848,7 +1914,7 @@ function hostAdvanceToQuestion(idx) {
       currentQuestion: {
         text: q.text,
         choices: q.choices,
-        correctIndex: q.correctIndex,
+        correctIndex: -1, // התשובה הנכונה נשלחת רק בסוף השאלה
         crowd: !!q.crowd,
         crowdTally: null,
         crowdWinners: null,
@@ -1873,7 +1939,7 @@ function hostAdvanceToQuestion(idx) {
     currentQuestion: {
       text: q.text,
       choices: q.choices,
-      correctIndex: q.correctIndex,
+      correctIndex: -1, // התשובה הנכונה נשלחת רק בסוף השאלה
       crowd: !!q.crowd,
       crowdTally: null,
       crowdWinners: null,
@@ -1894,7 +1960,7 @@ function hostRestartQuestion() {
   if (!hostRoomState) return;
   const idx = hostRoomState.questionIndex;
   clearTimeout(hostQuestionTimer);
-  db.ref('rooms/' + hostRoomCode + '/answers/' + idx).remove().then(() => {
+  delete hostFirstAnswers[idx]; db.ref('rooms/' + hostRoomCode + '/answers/' + idx).remove().then(() => {
     hostAdvanceToQuestion(idx);
   });
 }
@@ -1957,11 +2023,23 @@ function renderHostVideo(content) {
 
 function hostEndQuestion(idx) {
   db.ref('rooms/' + hostRoomCode + '/answers/' + idx).once('value').then(snap => {
-    const answers = snap.val() || {};
+    const updates = {};
+    const rawAnswers = snap.val() || {};
+    const seen = hostFirstAnswers[idx] || {};
+    // מקבלים תשובות רק משחקנים אמיתיים, ותמיד את התשובה הראשונה שהם שלחו
+    const answers = {};
+    Object.keys(rawAnswers).forEach(pid => {
+      if (!hostKnownPlayers[pid]) return;
+      const a = seen[pid] || rawAnswers[pid];
+      if (a && typeof a.choiceIndex === 'number') answers[pid] = { choiceIndex: a.choiceIndex, at: a.at || 0 };
+    });
+    Object.keys(rawAnswers).forEach(pid => {
+      if (!answers[pid]) updates['answers/' + idx + '/' + pid] = null; // תשובה מזויפת - נמחקת
+      else if (rawAnswers[pid].choiceIndex !== answers[pid].choiceIndex) updates['answers/' + idx + '/' + pid + '/choiceIndex'] = answers[pid].choiceIndex;
+    });
     const q = hostQuestions[idx];
     const startAt = (hostRoomState.currentQuestion && hostRoomState.currentQuestion.startAt) || 0;
     const effectiveDuration = (hostRoomState.currentQuestion && hostRoomState.currentQuestion.duration) || hostSettings.duration;
-    const updates = {};
     let crowdWinners = null;
     if (q.crowd) {
       // סופרים כמה בחרו כל תשובה, והנכונה היא זו שקיבלה הכי הרבה (בתיקו - כל התשובות שהובילו)
@@ -1990,13 +2068,14 @@ function hostEndQuestion(idx) {
       }
       updates['answers/' + idx + '/' + pid + '/pointsEarned'] = points;
       updates['answers/' + idx + '/' + pid + '/correct'] = correct;
+      // הניקוד האמיתי נשמר אצל המנחה, ומשם נכתב למאגר
+      hostTrueScores[pid] = (hostTrueScores[pid] || 0) + points;
+      updates['players/' + pid + '/score'] = hostTrueScores[pid];
     });
+    // התשובה הנכונה נשלחת לשחקנים רק עכשיו, אחרי שהזמן נגמר
+    if (!q.crowd) updates['currentQuestion/correctIndex'] = q.correctIndex;
     updates['phase'] = 'reveal';
     db.ref('rooms/' + hostRoomCode).update(updates).then(() => {
-      Object.keys(answers).forEach(pid => {
-        const pts = updates['answers/' + idx + '/' + pid + '/pointsEarned'];
-        db.ref('rooms/' + hostRoomCode + '/players/' + pid + '/score').transaction(cur => (cur || 0) + pts);
-      });
     });
   });
 }
@@ -2207,7 +2286,7 @@ function hostSwapCurrent(text) {
   if (old.duration) inst.duration = old.duration;
   hostQuestions[idx] = inst;
   hostMgmtEdit = null;
-  db.ref('rooms/' + hostRoomCode + '/answers/' + idx).remove().then(() => hostGoToQuestion(idx));
+  delete hostFirstAnswers[idx]; db.ref('rooms/' + hostRoomCode + '/answers/' + idx).remove().then(() => hostGoToQuestion(idx));
 }
 
 function renderHostMgmtEditHtml() {
@@ -3253,12 +3332,20 @@ function applyCustomChoiceCount() {
   if (val >= 1 && val <= 10) setNewQuestionChoiceCount(val);
 }
 
-const ADMIN_PIN_KEY = 'trivia_admin_pin';
-/* ===== הקוד הסודי כבוי כרגע לפי בקשת שמואל.
-       כדי להחזיר את הקוד: לשנות כאן false ל-true. זה כל מה שצריך. ===== */
-const ADMIN_PIN_REQUIRED = false;
+/* ===== הקוד הסודי דולק. הקוד עצמו לא כתוב בשום מקום - נשמר רק "טביעת אצבע" שלו,
+       כך שמי שפותח F12 לא יכול לקרוא אותו. ===== */
+const ADMIN_PIN_KEY = 'trivia_admin_pin_h';
+const ADMIN_PIN_REQUIRED = true;
+const ADMIN_PIN_DEFAULT_HASH = '8b6ca7d5';
+function pinHash(p) {
+  let h = 2166136261 >>> 0;
+  const s = 'bb-salt-' + p;
+  for (let r = 0; r < 1000; r++) for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  return h.toString(16);
+}
+localStorage.removeItem('trivia_admin_pin'); // הקוד הישן היה כתוב בגלוי - מוחקים אותו
 if (!localStorage.getItem(ADMIN_PIN_KEY)) {
-  localStorage.setItem(ADMIN_PIN_KEY, '34613');
+  localStorage.setItem(ADMIN_PIN_KEY, ADMIN_PIN_DEFAULT_HASH);
 }
 const ENTRY_PHOTOS_KEY = 'trivia_entry_photos';
 function getEntryPhotos() {
@@ -3575,7 +3662,7 @@ function showPinLockScreen() {
 function setAdminPin() {
   const val = document.getElementById('admin-new-pin').value.trim();
   if (val.length !== 5 || !/^\d{5}$/.test(val)) { alert('צריך בדיוק 5 ספרות'); return; }
-  localStorage.setItem(ADMIN_PIN_KEY, val);
+  localStorage.setItem(ADMIN_PIN_KEY, pinHash(val));
   afterPinSuccess();
 }
 
@@ -3583,7 +3670,7 @@ function checkAdminPin() {
   const input = document.getElementById('admin-pin-input');
   const val = input.value.trim();
   const saved = localStorage.getItem(ADMIN_PIN_KEY);
-  if (val === saved) {
+  if (pinHash(val) === saved) {
     afterPinSuccess();
   } else {
     if (pinLockTarget === 'admin') captureEntryPhoto();
@@ -4006,7 +4093,7 @@ function changeAdminPin() {
     msg.textContent = '❌ צריך בדיוק 5 ספרות';
     return;
   }
-  localStorage.setItem(ADMIN_PIN_KEY, val);
+  localStorage.setItem(ADMIN_PIN_KEY, pinHash(val));
   msg.style.display = 'block';
   msg.style.color = '#38c172';
   msg.textContent = '✅ הקוד הסודי עודכן!';
