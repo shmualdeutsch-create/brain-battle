@@ -903,6 +903,7 @@
 
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script>
 // בנק שאלות הטריוויה - ידע כללי + שאלות חשיבה, מתאים לכל הגילאים
 // כל שאלה: q = השאלה, choices = 4 תשובות אפשריות, correct = מקום התשובה הנכונה (0-3)
@@ -1261,6 +1262,9 @@ function pickRandomQuestions(n, excludeCrowd) {
 }
 
 function getPlayerId() {
+  // כשיש התחברות אנונימית - המזהה של השחקן הוא המזהה שהשרת של גוגל נתן לו.
+  // ככה השרת יכול לבדוק שכל אחד כותב רק את התשובה שלו.
+  if (myUid) return myUid;
   let id = sessionStorage.getItem('trivia_player_id');
   if (!id) {
     id = 'p' + Math.random().toString(36).slice(2, 10);
@@ -1272,11 +1276,23 @@ function getPlayerId() {
 /* ===================== חיבור Firebase ===================== */
 let firebaseReady = false;
 let db = null;
+let myUid = null;
+let authReady = Promise.resolve();
 try {
   if (typeof FIREBASE_CONFIG !== 'undefined' && FIREBASE_CONFIG.apiKey) {
     firebase.initializeApp(FIREBASE_CONFIG);
     db = firebase.database();
     firebaseReady = true;
+    /* התחברות אנונימית: כל לשונית מקבלת מזהה סודי מהשרת של גוגל.
+       חוקי האבטחה בשרת משתמשים בו כדי לדעת מי המנחה ומי שחקן.
+       אם ההתחברות עוד לא דלוקה ב-Firebase - המשחק ממשיך לעבוד כמו קודם. */
+    if (firebase.auth) {
+      const auth = firebase.auth();
+      authReady = auth.setPersistence(firebase.auth.Auth.Persistence.SESSION)
+        .then(() => auth.currentUser || auth.signInAnonymously().then(c => c.user))
+        .then(u => { myUid = (u && u.uid) || null; })
+        .catch(e => { console.warn('Anonymous sign-in not available', e && e.code); });
+    }
   }
 } catch (e) {
   console.warn('Firebase not available yet', e);
@@ -1362,7 +1378,8 @@ function showJoinFlow(code, roomData) {
   content.appendChild(backBtn);
 }
 
-function pickNameAndJoin(code, name) {
+function pickNameAndJoin(code, name) { authReady.then(() => _pickNameAndJoin(code, name)); }
+function _pickNameAndJoin(code, name) {
   playerRoomCode = code;
   playerId = getPlayerId();
   playerAnsweredIndex = -1;
@@ -1681,7 +1698,8 @@ function generateRoomCode() {
   return String(Math.floor(1000 + Math.random() * 9000));
 }
 
-function createRoom() {
+function createRoom() { authReady.then(_createRoom); }
+function _createRoom() {
   const extras = pendingRoomExtras;
   hostQuestions = (extras && extras.questions && extras.questions.length)
     ? extras.questions
@@ -1706,6 +1724,7 @@ function createRoom() {
 
   const roomData = {
     hostId: hostPlayerId,
+    hostUid: myUid || null, // המזהה הסודי של המנחה - רק הוא יכול לשנות ניקוד ומהלך משחק
     createdAt: firebase.database.ServerValue.TIMESTAMP,
     phase: 'lobby',
     totalQuestions: hostQuestions.filter(q => q.type !== "slide").length,
@@ -2777,7 +2796,8 @@ function goJoinSetup() {
   document.getElementById('join-error').style.display = 'none';
 }
 
-function joinRoom() {
+function joinRoom() { authReady.then(_joinRoom); }
+function _joinRoom() {
   const code = document.getElementById('join-code-input').value.trim();
   const name = document.getElementById('join-name-input').value.trim() || 'שחקן';
   const errEl = document.getElementById('join-error');
