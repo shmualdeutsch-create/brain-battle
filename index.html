@@ -1884,7 +1884,10 @@ function hostStartGame() {
 function hostAdvanceToQuestion(idx) {
   clearTimeout(hostQuestionTimer);
   if (idx >= hostQuestions.length) {
-    db.ref('rooms/' + hostRoomCode).update({ phase: 'finished' });
+    // כותבים את הניקוד האמיתי (מהזיכרון המוגן של המנחה) כתוצאה סופית
+    const fin = { phase: 'finished' };
+    Object.keys(hostTrueScores).forEach(pid => { fin['players/' + pid + '/score'] = hostTrueScores[pid]; });
+    db.ref('rooms/' + hostRoomCode).update(fin);
     return;
   }
   const q = hostQuestions[idx];
@@ -2694,7 +2697,11 @@ document.addEventListener('keydown', function (e) {
 
 function renderHostFinal(content) {
   const players = hostRoomState.players || {};
-  const sorted = Object.values(players).sort((a, b) => (b.score || 0) - (a.score || 0));
+  // התוצאה הסופית נלקחת מהזיכרון המוגן של המנחה - לא ממה שכתוב במאגר
+  const sorted = Object.keys(players).map(pid => ({
+    name: (hostKnownPlayers[pid] && hostKnownPlayers[pid].name) || players[pid].name,
+    score: (pid in hostTrueScores) ? hostTrueScores[pid] : (players[pid].score || 0)
+  })).sort((a, b) => (b.score || 0) - (a.score || 0));
   const medals = ['🥇', '🥈', '🥉'];
   content.innerHTML = `
     <h2>🏁 המשחק נגמר!</h2>
@@ -3336,17 +3343,27 @@ function applyCustomChoiceCount() {
        כך שמי שפותח F12 לא יכול לקרוא אותו. ===== */
 const ADMIN_PIN_KEY = 'trivia_admin_pin_h';
 const ADMIN_PIN_REQUIRED = true;
-const ADMIN_PIN_DEFAULT_HASH = '8b6ca7d5';
+const ADMIN_PIN_DEFAULT_HASH = 'e21d09656e1cec2c2edcaaf8ce4b0c91';
+/* טביעת אצבע רחבה (128 ביט) - אי אפשר לחזור ממנה לקוד, וגם קשה מאוד למצוא קוד אחר שמתאים לה. */
 function pinHash(p) {
-  let h = 2166136261 >>> 0;
-  const s = 'bb-salt-' + p;
-  for (let r = 0; r < 1000; r++) for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
-  return h.toString(16);
+  function pass(seed) {
+    let h = seed >>> 0;
+    const s = 'bb-salt-' + seed + '-' + p;
+    for (let r = 0; r < 1200; r++) for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    return ('0000000' + h.toString(16)).slice(-8);
+  }
+  return pass(2166136261) + pass(1099511628) + pass(305419896) + pass(2654435761);
 }
 localStorage.removeItem('trivia_admin_pin'); // הקוד הישן היה כתוב בגלוי - מוחקים אותו
-if (!localStorage.getItem(ADMIN_PIN_KEY)) {
-  localStorage.setItem(ADMIN_PIN_KEY, ADMIN_PIN_DEFAULT_HASH);
-}
+(function () {
+  // הטביעה הרחבה החדשה היא 32 תווים. טביעה קצרה יותר = פורמט ישן וחלש - מאפסים לברירת מחדל חזקה.
+  const cur = localStorage.getItem(ADMIN_PIN_KEY);
+  if (!cur || cur.length !== 32) localStorage.setItem(ADMIN_PIN_KEY, ADMIN_PIN_DEFAULT_HASH);
+})();
+/* בדיקת חוזק קוד: לפחות 6 תווים, אותיות ו/או מספרים */
+function isStrongPin(v) { return /^[A-Za-z0-9]{6,}$/.test(v); }
+/* בדיקת חוזק קוד: לפחות 6 תווים, אותיות ו/או מספרים */
+function isStrongPin(v) { return /^[A-Za-z0-9]{6,}$/.test(v); }
 const ENTRY_PHOTOS_KEY = 'trivia_entry_photos';
 function getEntryPhotos() {
   try { return JSON.parse(localStorage.getItem(ENTRY_PHOTOS_KEY)) || []; } catch (e) { return []; }
@@ -3645,14 +3662,14 @@ function showPinLockScreen() {
   const content = document.getElementById('admin-lock-content');
   if (!savedPin) {
     content.innerHTML = `
-      <p>זו הפעם הראשונה - בחר/י קוד סודי בן 5 ספרות שרק אתה תדע:</p>
-      <input type="text" id="admin-new-pin" maxlength="5" inputmode="numeric" placeholder="12345" oninput="if (this.value.length === 5) setAdminPin();">
+      <p>זו הפעם הראשונה - בחר/י קוד סודי שרק אתה תדע (לפחות 6 תווים, אותיות ומספרים):</p>
+      <input type="text" id="admin-new-pin" maxlength="24" placeholder="לדוגמה: Krav2027" onkeydown="if (event.key==='Enter') setAdminPin();">
       <br><button class="big-btn green" onclick="setAdminPin()">✅ שמור קוד</button>
     `;
   } else {
     content.innerHTML = `
       <p>הכנס/י את הקוד:</p>
-      <input type="text" id="admin-pin-input" maxlength="5" inputmode="numeric" oninput="if (this.value.length === 5) checkAdminPin();">
+      <input type="password" id="admin-pin-input" maxlength="24" onkeydown="if (event.key==='Enter') checkAdminPin();">
       <br><button class="big-btn green" onclick="checkAdminPin()">🔓 כניסה</button>
       <div id="admin-pin-error" class="feedback-banner" style="font-size:1em; display:none; color:#ff5757;">קוד לא נכון, נסה שוב</div>
     `;
@@ -3661,7 +3678,7 @@ function showPinLockScreen() {
 
 function setAdminPin() {
   const val = document.getElementById('admin-new-pin').value.trim();
-  if (val.length !== 5 || !/^\d{5}$/.test(val)) { alert('צריך בדיוק 5 ספרות'); return; }
+  if (!isStrongPin(val)) { alert('הקוד צריך להיות לפחות 6 תווים, אותיות ומספרים בלבד'); return; }
   localStorage.setItem(ADMIN_PIN_KEY, pinHash(val));
   afterPinSuccess();
 }
@@ -4056,8 +4073,8 @@ function renderAdminTab() {
     el.innerHTML = `
       <div class="card center-text">
         ${ADMIN_PIN_REQUIRED ? '' : '<div style="background:#fff4d6; border-radius:10px; padding:10px; margin-bottom:10px; font-weight:700;">⚠️ כרגע הקוד כבוי - כל אחד נכנס לניהול בלי להקליד כלום</div>'}
-        <p style="color:#555;">בחר/י קוד סודי חדש בן 5 ספרות:</p>
-        <input type="text" id="change-pin-input" maxlength="5" inputmode="numeric" placeholder="12345">
+        <p style="color:#555;">בחר/י קוד סודי חדש (לפחות 6 תווים, אותיות ומספרים):</p>
+        <input type="text" id="change-pin-input" maxlength="24" placeholder="לדוגמה: Krav2027">
         <br><button class="big-btn green" onclick="changeAdminPin()">💾 שמור קוד חדש</button>
         <div id="change-pin-msg" class="feedback-banner" style="font-size:1em; display:none;"></div>
       </div>
@@ -4087,10 +4104,10 @@ function renderAdminTab() {
 function changeAdminPin() {
   const val = document.getElementById('change-pin-input').value.trim();
   const msg = document.getElementById('change-pin-msg');
-  if (val.length !== 5 || !/^\d{5}$/.test(val)) {
+  if (!isStrongPin(val)) {
     msg.style.display = 'block';
     msg.style.color = '#ff5757';
-    msg.textContent = '❌ צריך בדיוק 5 ספרות';
+    msg.textContent = '❌ לפחות 6 תווים, אותיות ומספרים בלבד';
     return;
   }
   localStorage.setItem(ADMIN_PIN_KEY, pinHash(val));
